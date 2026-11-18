@@ -16,6 +16,7 @@ preferences are what reach the stores over UCP.
     GET  /api/me                      (auth) who the token belongs to
     GET  /api/profile                 (auth) get this user's buyer profile
     PATCH /api/profile                (auth) update this user's buyer or market preferences
+    GET  /api/auto-detect-location    (auth) geolocate the request IP for profile autofill
     POST /api/chat                    (auth) one chat turn (agent.py + shop.py)
     POST /api/checkout/details        (auth) the checkout card's delivery details form
     POST /api/checkout/start          (auth) a cart card's Checkout button, for one store
@@ -32,8 +33,10 @@ Run:  uv run python client.py
 
 import asyncio
 import hashlib
+import ipaddress
 import json
 import logging
+import os
 import time
 import uuid
 from contextlib import asynccontextmanager
@@ -158,6 +161,131 @@ app.add_middleware(
 def read_profile() -> dict:
     with PROFILE_PATH.open(encoding="utf-8") as f:
         return json.load(f)
+
+
+def _forwarded_client_ip(request: Request) -> str | None:
+    """Get the rightmost public IP from X-Forwarded-For."""
+    forwarded_values = request.headers.getlist("x-forwarded-for")
+    forwarded_for = ",".join(forwarded_values)
+    if not forwarded_for:
+        logger.info("Geolocation skipped: X-Forwarded-For header is missing")
+        return None
+
+    # Heroku appends the connecting client IP to the right side of this header.
+    candidate = forwarded_for.rsplit(",", 1)[-1].strip()
+    try:
+        address = ipaddress.ip_address(candidate)
+    except ValueError:
+        logger.warning("Geolocation skipped: rightmost X-Forwarded-For value is not a valid IP")
+        return None
+
+    if not address.is_global:
+        logger.info(
+            "Geolocation skipped: forwarded address is not globally routable (IPv%s)",
+            address.version,
+        )
+        return None
+
+    logger.info("Geolocation accepted forwarded client IP (IPv%s)", address.version)
+    return str(address)
+
+
+def _browser_language(request: Request) -> str:
+    accept_language = request.headers.get("accept-language", "")
+    language = accept_language.split(",", 1)[0].split(";", 1)[0].strip()
+    return language if language and language != "*" else "en"
+
+
+async def _lookup_location(client_ip: str, language: str) -> dict[str, str]:
+    location = {
+        "city": "",
+        "country": "",
+        "preferred_currency": "",
+        "language": language,
+        "region": "",
+        "postal_code": "",
+    }
+
+    api_key = os.getenv("IPGEOLOCATION_API_KEY")
+    if not api_key:
+        logger.warning("Geolocation unavailable: IPGEOLOCATION_API_KEY is not configured")
+        return location
+
+    logger.info("Geolocation provider request started (IPGeolocation.io)")
+    try:
+        async with httpx.AsyncClient(timeout=5.0) as client:
+            response = await client.get(
+                "https://api.ipgeolocation.io/v3/ipgeo",
+                params={"apiKey": api_key, "ip": client_ip},
+            )
+            logger.info("Geolocation provider responded with HTTP %s", response.status_code)
+            response.raise_for_status()
+            data = response.json()
+            print("This is the geolocation data\n ",data)
+    except httpx.HTTPStatusError as exc:
+        logger.warning("Geolocation provider returned HTTP %s", exc.response.status_code)
+        return location
+    except httpx.RequestError as exc:
+        logger.warning("Geolocation provider request failed (%s)", type(exc).__name__)
+        return location
+    except ValueError:
+        logger.warning("Geolocation provider returned invalid JSON")
+        return location
+
+    if not isinstance(data, dict) or data.get("message") or data.get("error"):
+        logger.warning("Geolocation provider returned an unavailable result")
+        return location
+
+    provider_location = data.get("location")
+    provider_currency = data.get("currency")
+    if not isinstance(provider_location, dict):
+        logger.warning("Geolocation provider response is missing location data")
+        return location
+
+    country = provider_location.get("country_code2")
+    if isinstance(country, str):
+        location["country"] = country.strip().upper()
+
+    city = provider_location.get("city")
+    if isinstance(city, str):
+        location["city"] = city.strip()
+
+    district = provider_location.get("district")
+    if location["city"]:
+        location["region"] = location["city"]
+    elif isinstance(district, str) and district.strip():
+        location["region"] = district.strip()
+
+    currency = provider_currency.get("code") if isinstance(provider_currency, dict) else None
+    if isinstance(currency, str):
+        location["preferred_currency"] = currency.strip().upper()
+
+    if not location["region"]:
+        region_code = provider_location.get("state_code")
+        if isinstance(region_code, str):
+            region_code = region_code.strip()
+            country_prefix = f"{location['country']}-"
+            location["region"] = (
+                region_code[len(country_prefix):]
+                if location["country"] and region_code.startswith(country_prefix)
+                else region_code
+            )
+        elif isinstance(provider_location.get("state_prov"), str):
+            location["region"] = provider_location["state_prov"].strip()
+
+    postal_code = provider_location.get("zipcode")
+    if isinstance(postal_code, str):
+        location["postal_code"] = postal_code.strip()
+
+    logger.info(
+        "Geolocation lookup complete (city=%s, country=%s, currency=%s, region=%s, postal_code=%s)",
+        bool(location["city"]),
+        bool(location["country"]),
+        bool(location["preferred_currency"]),
+        bool(location["region"]),
+        bool(location["postal_code"]),
+    )
+    return location
 
 
 # ----------------------------------------------------------- store calls
@@ -323,6 +451,28 @@ def current_user(authorization: str = Header(default="")) -> str:
     if not username:
         raise HTTPException(status_code=401, detail="Log in to continue")
     return username
+
+
+@app.get("/api/auto-detect-location", dependencies=[Depends(current_user)])
+async def auto_detect_location(
+    request: Request,
+) -> dict[str, str]:
+    """Geolocate the rightmost public IP in the forwarded-for header."""
+    logger.info("Location detection request received")
+    location = {
+        "city": "",
+        "country": "",
+        "preferred_currency": "",
+        "language": _browser_language(request),
+        "region": "",
+        "postal_code": "",
+    }
+
+    client_ip = _forwarded_client_ip(request)
+    if not client_ip:
+        return location
+
+    return await _lookup_location(client_ip, location["language"])
 
 
 @app.post("/api/login")
