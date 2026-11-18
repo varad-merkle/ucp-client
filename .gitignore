@@ -1,0 +1,44 @@
+# Virtual environment
+.venv/
+venv/
+env/
+
+# Python cache
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.Python
+
+# Environment variables (may contain API keys)
+.env
+.env.*
+!.env.example
+
+# Buyer profile database — contains personal data; do not commit
+buyer_profile.db
+*.db
+
+# Test databases
+tests/*.db
+
+# Distribution / packaging
+dist/
+build/
+*.egg-info/
+
+# IDE
+.idea/
+.vscode/
+*.swp
+
+# OS
+.DS_Store
+Thumbs.db
+
+
+.scannerwork/
+# Test and coverage output
+.pytest_cache/
+.coverage
+coverage.xml
