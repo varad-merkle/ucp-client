@@ -68,7 +68,26 @@ from merchants import Merchant, Registry
 from profile_store import get_profile, init_db, update_profile
 from shop import Shop
 
+import geoip2.database
+from babel.numbers import get_territory_currencies
+from geoip2.errors import AddressNotFoundError
+
 load_dotenv()
+logger = logging.getLogger(__name__)
+
+BASE_DIR = Path(__file__).resolve().parent
+_raw_db_path = Path(os.getenv("GEOIP_DB_PATH", "data/GeoLite2-City.mmdb"))
+GEOIP_DB_PATH = _raw_db_path if _raw_db_path.is_absolute() else BASE_DIR / _raw_db_path
+
+try:
+    _geo_reader: geoip2.database.Reader | None = (
+        geoip2.database.Reader(str(GEOIP_DB_PATH)) if GEOIP_DB_PATH.exists() else None
+    )
+    if _geo_reader is None:
+        logger.warning("Geolocation unavailable: GeoLite2 database not found at %s", GEOIP_DB_PATH)
+except Exception as exc:
+    logger.warning("Geolocation unavailable: failed to open GeoLite2 database (%s)", type(exc).__name__)
+    _geo_reader = None
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 logger = logging.getLogger("ucp-client")
@@ -196,99 +215,174 @@ def _browser_language(request: Request) -> str:
     return language if language and language != "*" else "en"
 
 
-async def _lookup_location(client_ip: str, language: str) -> dict[str, str]:
-    location = {
-        "city": "",
-        "country": "",
-        "preferred_currency": "",
-        "language": language,
-        "region": "",
-        "postal_code": "",
-    }
+# async def _lookup_location(client_ip: str, language: str) -> dict[str, str]:
+#     location = {
+#         "city": "",
+#         "country": "",
+#         "preferred_currency": "",
+#         "language": language,
+#         "region": "",
+#         "postal_code": "",
+#     }
 
-    api_key = os.getenv("IPGEOLOCATION_API_KEY")
-    if not api_key:
-        logger.warning("Geolocation unavailable: IPGEOLOCATION_API_KEY is not configured")
-        return location
+#     api_key = os.getenv("IPGEOLOCATION_API_KEY")
+#     if not api_key:
+#         logger.warning("Geolocation unavailable: IPGEOLOCATION_API_KEY is not configured")
+#         return location
 
-    logger.info("Geolocation provider request started (IPGeolocation.io)")
-    try:
-        async with httpx.AsyncClient(timeout=5.0) as client:
-            response = await client.get(
-                "https://api.ipgeolocation.io/v3/ipgeo",
-                params={"apiKey": api_key, "ip": client_ip},
-            )
-            logger.info("Geolocation provider responded with HTTP %s", response.status_code)
-            response.raise_for_status()
-            data = response.json()
-            print("This is the geolocation data\n ",data)
-    except httpx.HTTPStatusError as exc:
-        logger.warning("Geolocation provider returned HTTP %s", exc.response.status_code)
-        return location
-    except httpx.RequestError as exc:
-        logger.warning("Geolocation provider request failed (%s)", type(exc).__name__)
-        return location
-    except ValueError:
-        logger.warning("Geolocation provider returned invalid JSON")
-        return location
+#     logger.info("Geolocation provider request started (IPGeolocation.io)")
+#     try:
+#         async with httpx.AsyncClient(timeout=5.0) as client:
+#             response = await client.get(
+#                 "https://api.ipgeolocation.io/v3/ipgeo",
+#                 params={"apiKey": api_key, "ip": client_ip},
+#             )
+#             logger.info("Geolocation provider responded with HTTP %s", response.status_code)
+#             response.raise_for_status()
+#             data = response.json()
+#             print("This is the geolocation data\n ",data)
+#     except httpx.HTTPStatusError as exc:
+#         logger.warning("Geolocation provider returned HTTP %s", exc.response.status_code)
+#         return location
+#     except httpx.RequestError as exc:
+#         logger.warning("Geolocation provider request failed (%s)", type(exc).__name__)
+#         return location
+#     except ValueError:
+#         logger.warning("Geolocation provider returned invalid JSON")
+#         return location
 
-    if not isinstance(data, dict) or data.get("message") or data.get("error"):
-        logger.warning("Geolocation provider returned an unavailable result")
-        return location
+#     if not isinstance(data, dict) or data.get("message") or data.get("error"):
+#         logger.warning("Geolocation provider returned an unavailable result")
+#         return location
 
-    provider_location = data.get("location")
-    provider_currency = data.get("currency")
-    if not isinstance(provider_location, dict):
-        logger.warning("Geolocation provider response is missing location data")
-        return location
+#     provider_location = data.get("location")
+#     provider_currency = data.get("currency")
+#     if not isinstance(provider_location, dict):
+#         logger.warning("Geolocation provider response is missing location data")
+#         return location
 
-    country = provider_location.get("country_code2")
-    if isinstance(country, str):
-        location["country"] = country.strip().upper()
+#     country = provider_location.get("country_code2")
+#     if isinstance(country, str):
+#         location["country"] = country.strip().upper()
 
-    city = provider_location.get("city")
-    if isinstance(city, str):
-        location["city"] = city.strip()
+#     city = provider_location.get("city")
+#     if isinstance(city, str):
+#         location["city"] = city.strip()
 
-    district = provider_location.get("district")
-    if location["city"]:
-        location["region"] = location["city"]
-    elif isinstance(district, str) and district.strip():
-        location["region"] = district.strip()
+#     district = provider_location.get("district")
+#     if location["city"]:
+#         location["region"] = location["city"]
+#     elif isinstance(district, str) and district.strip():
+#         location["region"] = district.strip()
 
-    currency = provider_currency.get("code") if isinstance(provider_currency, dict) else None
-    if isinstance(currency, str):
-        location["preferred_currency"] = currency.strip().upper()
+#     currency = provider_currency.get("code") if isinstance(provider_currency, dict) else None
+#     if isinstance(currency, str):
+#         location["preferred_currency"] = currency.strip().upper()
 
-    if not location["region"]:
-        region_code = provider_location.get("state_code")
-        if isinstance(region_code, str):
-            region_code = region_code.strip()
-            country_prefix = f"{location['country']}-"
-            location["region"] = (
-                region_code[len(country_prefix):]
-                if location["country"] and region_code.startswith(country_prefix)
-                else region_code
-            )
-        elif isinstance(provider_location.get("state_prov"), str):
-            location["region"] = provider_location["state_prov"].strip()
+#     if not location["region"]:
+#         region_code = provider_location.get("state_code")
+#         if isinstance(region_code, str):
+#             region_code = region_code.strip()
+#             country_prefix = f"{location['country']}-"
+#             location["region"] = (
+#                 region_code[len(country_prefix):]
+#                 if location["country"] and region_code.startswith(country_prefix)
+#                 else region_code
+#             )
+#         elif isinstance(provider_location.get("state_prov"), str):
+#             location["region"] = provider_location["state_prov"].strip()
 
-    postal_code = provider_location.get("zipcode")
-    if isinstance(postal_code, str):
-        location["postal_code"] = postal_code.strip()
+#     postal_code = provider_location.get("zipcode")
+#     if isinstance(postal_code, str):
+#         location["postal_code"] = postal_code.strip()
 
-    logger.info(
-        "Geolocation lookup complete (city=%s, country=%s, currency=%s, region=%s, postal_code=%s)",
-        bool(location["city"]),
-        bool(location["country"]),
-        bool(location["preferred_currency"]),
-        bool(location["region"]),
-        bool(location["postal_code"]),
-    )
-    return location
+#     logger.info(
+#         "Geolocation lookup complete (city=%s, country=%s, currency=%s, region=%s, postal_code=%s)",
+#         bool(location["city"]),
+#         bool(location["country"]),
+#         bool(location["preferred_currency"]),
+#         bool(location["region"]),
+#         bool(location["postal_code"]),
+#     )
+#     return location
 
 
 # ----------------------------------------------------------- store calls
+
+def _currency_for_country(country_code:str)-> str:
+    if not country_code:
+        return ""
+    try:
+        currencies=get_territory_currencies(country_code)
+    except Exception:
+        return ""
+    return currencies[0].strip().upper() if currencies else ""
+
+async def _lookup_location(client_ip:str, language:str)-> dict[str,str]:
+    location={
+        "city":"",
+        "country":"",
+        "preferred_currency":"",
+        "language":language,
+        "region":"",
+        "postal_code":"",
+    }
+
+    if _geo_reader is None:
+      logger.warning("Geolocation unavailable: GeoLite2 reader is not initialized")
+      return location
+
+    logger.info("Local GeoIP lookup started")
+    try:
+        record=_geo_reader.city(client_ip)
+    except AddressNotFoundError:
+        logger.info("Local GeoIP lookup: IP address not found in GeoLite2 database")
+        return location
+    except ValueError:
+        logger.warning("Local GeoIP lookup skipped: invalid IP address format")
+        return location
+    except Exception as exc:
+        logger.warning("Local GeoIP lookup failed (%s)", type(exc).__name__)
+        return location
+
+    city_names = record.city.names or {}
+    subdivisions = [
+        {"iso_code": subdivision.iso_code, "name": subdivision.name}
+        for subdivision in record.subdivisions
+    ]
+    postal_code = record.postal.code
+
+    logger.info(
+        "GeoIP2 fields (city_names=%r, country_iso_code=%r, subdivisions=%r, postal_code=%r)",
+        city_names,
+        record.country.iso_code,
+        subdivisions,
+        postal_code,
+    )
+
+    country=record.country.iso_code
+    if isinstance(country,str) and country.strip():
+        location["country"]=country.strip().upper()
+        location["preferred_currency"]=_currency_for_country(location["country"])
+
+        city_en=city_names.get("en")
+        if isinstance(city_en,str) and city_en.strip():
+            city_val=city_en.strip()
+            location["city"]=city_val
+            location["region"]=city_val
+
+        if isinstance(postal_code,str) and postal_code.strip():
+            location["postal_code"]=postal_code.strip()
+
+    logger.info(
+        "Geolocation lookup complete (city=%r, country=%r, currency=%r, region=%r, postal_code=%r)",
+        location["city"],
+        location["country"],
+        location["preferred_currency"],
+        location["region"],
+        location["postal_code"],
+    )
+    return location
 
 
 def error_message(exc: BaseException) -> str:

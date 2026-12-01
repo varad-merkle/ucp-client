@@ -3,7 +3,9 @@ name = "ucp-client"
 version = "0.1.0"
 requires-python = ">=3.11"
 dependencies = [
+    "babel>=2.18.0",
     "fastapi>=0.141.1",
+    "geoip2>=5.4.0",
     "httpx>=0.28.1",
     "mcp[cli]>=2.2.0",
     "openai>=3.24.0",
